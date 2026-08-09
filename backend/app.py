@@ -161,8 +161,12 @@ def fetch_satellite_image(lat, lon, zoom=17, grid_size=3):
 
     for dy in range(-half, half + 1):
         for dx in range(-half, half + 1):
+           # https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile
+            # url = (f"https://server.arcgisonline.com/ArcGIS/rest/services/"
+            #        f"World_Imagery/MapServer/tile/{zoom}/{cy + dy}/{cx + dx}")
             url = (f"https://server.arcgisonline.com/ArcGIS/rest/services/"
                    f"World_Imagery/MapServer/tile/{zoom}/{cy + dy}/{cx + dx}")
+            
             try:
                 resp = http_requests.get(url, timeout=15, headers=headers)
                 if resp.status_code == 200:
@@ -307,6 +311,178 @@ def twi_points():
     })
 
 
+def _run_pipeline(lat, lon, patch_id, cache_key):
+    """Shared detection pipeline used by /api/detect and /api/detect-custom."""
+    result = {"patch": patch_id, "lat": lat, "lon": lon,
+              "lulc": {}, "buildings": 0, "building_stats": None,
+              "lulc_error": None, "building_error": None,
+              "image": None, "satellite_image": None,
+              "soil": None, "soil_error": None}
+
+    try:
+        sat_img, img_path = fetch_satellite_image(lat, lon)
+    except Exception as e:
+        result["image_error"] = str(e)
+        return result
+
+    img_w, img_h = sat_img.size
+    total_px = img_w * img_h
+    annotated = sat_img.copy().convert("RGBA")
+    overlay   = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+    draw_ov   = ImageDraw.Draw(overlay)
+
+    if HAS_ROBOFLOW:
+        try:
+            client = InferenceHTTPClient(
+                api_url="https://serverless.roboflow.com",
+                api_key=ROBOFLOW_API_KEY,
+            )
+            lulc_raw = client.run_workflow(
+                workspace_name="detect-it",
+                workflow_id="general-segmentation-api-12",
+                images={"image": img_path},
+                parameters={"classes": "road, land, park, vegetation, river"},
+                use_cache=True,
+            )
+            predictions = (
+                lulc_raw[0].get("predictions", {}).get("predictions", [])
+                or lulc_raw[0].get("predictions", [])
+                or lulc_raw[0].get("output", {}).get("predictions", [])
+            )
+            union_mask   = defaultdict(lambda: np.zeros((img_h, img_w), np.uint8))
+            class_counts = defaultdict(int)
+            for pred in predictions:
+                lbl    = pred.get("class", "unknown").lower().strip()
+                points = pred.get("points", [])
+                if not points:
+                    continue
+                rgb   = LULC_COLORS.get(lbl, (128, 128, 128))
+                alpha = int(255 * LULC_OPACITY)
+                poly  = [(int(p["x"]), int(p["y"])) for p in points]
+                draw_ov.polygon(poly, fill=(*rgb, alpha), outline=(*rgb, 200))
+                m  = Image.new("L", (img_w, img_h), 0)
+                ImageDraw.Draw(m).polygon(poly, fill=255)
+                ma = np.array(m)
+                union_mask[lbl] = np.maximum(union_mask[lbl], ma)
+                class_counts[lbl] += 1
+            lulc = {}
+            for cls, mask in union_mask.items():
+                area = int((mask > 0).sum())
+                lulc[cls] = {"area_pct": round(area / total_px * 100, 2),
+                             "segments": class_counts[cls]}
+            result["lulc"] = lulc
+        except Exception as e:
+            result["lulc_error"] = str(e)
+    else:
+        result["lulc_error"] = "Roboflow SDK not installed"
+
+    annotated = Image.alpha_composite(annotated, overlay)
+
+    if HAS_YOLO and os.path.exists(YOLO_MODEL_PATH):
+        try:
+            yolo     = YOLO(YOLO_MODEL_PATH)
+            yolo_res = yolo.predict(source=img_path, conf=0.03, iou=0.30,
+                                    imgsz=640, verbose=False)
+            boxes     = yolo_res[0].boxes
+            bld_count = len(boxes)
+            result["buildings"] = bld_count
+            draw_ann  = ImageDraw.Draw(annotated)
+            bld_areas = []
+            for i in range(bld_count):
+                x1, y1, x2, y2 = map(int, boxes[i].xyxy[0].tolist())
+                if yolo_res[0].masks is not None:
+                    mask = yolo_res[0].masks[i].data[0].cpu().numpy()
+                    mp   = Image.fromarray((mask * 255).astype(np.uint8))
+                    mp   = mp.resize((img_w, img_h))
+                    ma   = np.array(mp)
+                    bld_areas.append(int((ma > 127).sum()))
+                    bo   = np.zeros((img_h, img_w, 4), dtype=np.uint8)
+                    bo[ma > 127] = (255, 140, 0, 90)
+                    annotated = Image.alpha_composite(annotated, Image.fromarray(bo, "RGBA"))
+                    draw_ann  = ImageDraw.Draw(annotated)
+                else:
+                    bld_areas.append((x2 - x1) * (y2 - y1))
+                draw_ann.rectangle([x1, y1, x2, y2], outline=(255, 200, 0, 255), width=2)
+            if bld_areas:
+                result["building_stats"] = {
+                    "total_footprint_pct": round(sum(bld_areas) / total_px * 100, 2),
+                    "avg_area_pct":  round(float(np.mean(bld_areas)) / total_px * 100, 4),
+                    "largest_pct":   round(max(bld_areas) / total_px * 100, 4),
+                    "smallest_pct":  round(min(bld_areas) / total_px * 100, 4),
+                }
+        except Exception as e:
+            result["building_error"] = str(e)
+    else:
+        result["building_error"] = "YOLO not available"
+
+    ann_rgb = annotated.convert("RGB")
+    buf = io.BytesIO()
+    ann_rgb.save(buf, format="JPEG", quality=85)
+    result["image"] = base64.b64encode(buf.getvalue()).decode()
+    ann_path = os.path.join(DETECT_CACHE_DIR, f"{cache_key}_annotated.jpg")
+    sat_path = os.path.join(DETECT_CACHE_DIR, f"{cache_key}_satellite.jpg")
+    ann_rgb.save(ann_path, format="JPEG", quality=85)
+    sat_img.convert("RGB").save(sat_path, format="JPEG", quality=85)
+    result["image_path"]           = f"/api/cache-image/{cache_key}_annotated.jpg"
+    result["satellite_image_path"] = f"/api/cache-image/{cache_key}_satellite.jpg"
+
+    try:
+        soil_url  = (f"https://rest.isric.org/soilgrids/v2.0/classification/query"
+                     f"?lon={lon}&lat={lat}&number_classes=5")
+        soil_resp = http_requests.get(soil_url, timeout=15)
+        if soil_resp.status_code == 200:
+            soil_json     = soil_resp.json()
+            primary_class = soil_json.get("wrb_class_name", "Unknown")
+            probabilities = soil_json.get("wrb_class_probability", [])
+            soil_info     = SOIL_INFILTRATION.get(primary_class, {
+                "rate": (5, 15), "desc": "Unknown soil classification", "drainage": "Unknown"
+            })
+            avg_rate = round((soil_info["rate"][0] + soil_info["rate"][1]) / 2, 1)
+            result["soil"] = {
+                "primary_class":     primary_class,
+                "probabilities":     probabilities,
+                "description":       soil_info["desc"],
+                "drainage":          soil_info["drainage"],
+                "infiltration_min":  soil_info["rate"][0],
+                "infiltration_max":  soil_info["rate"][1],
+                "infiltration_avg":  avg_rate,
+            }
+        else:
+            result["soil_error"] = f"SoilGrids HTTP {soil_resp.status_code}"
+    except Exception as e:
+        result["soil_error"] = str(e)
+
+    try:
+        elev_url  = f"https://api.open-meteo.com/v1/elevation?latitude={lat}&longitude={lon}"
+        elev_resp = http_requests.get(elev_url, timeout=10)
+        if elev_resp.status_code == 200:
+            result["elevation"] = elev_resp.json().get("elevation", [None])[0]
+            logger.info(f"[PIPELINE] Elevation: {result['elevation']}m")
+        else:
+            result["elevation_error"] = str(elev_resp.status_code)
+    except Exception as e:
+        result["elevation_error"] = str(e)
+
+    try:
+        if GEOAPIFY_API_KEY:
+            geo_url  = (f"https://api.geoapify.com/v1/geocode/reverse"
+                        f"?lat={lat}&lon={lon}&apiKey={GEOAPIFY_API_KEY}")
+            geo_resp = http_requests.get(geo_url, timeout=10)
+            if geo_resp.status_code == 200:
+                features = geo_resp.json().get("features", [])
+                if features:
+                    props = features[0].get("properties", {})
+                    result["place_name"] = props.get("formatted", "Unknown Location")
+                    result["district"]   = props.get("district", props.get("city", "Karachi"))
+                    logger.info(f"[PIPELINE] Geocoded: {result['place_name']}")
+            else:
+                result["geo_error"] = str(geo_resp.status_code)
+    except Exception as e:
+        result["geo_error"] = str(e)
+
+    return result
+
+
 @app.route("/api/detect", methods=["POST"])
 def detect():
     data = request.json
@@ -328,204 +504,7 @@ def detect():
         except Exception as e:
             logger.warning(f"[DETECT] Corrupted cache for {cache_key}: {e}")
 
-    result = {"patch": patch_id, "lat": lat, "lon": lon,
-              "lulc": {}, "buildings": 0, "building_stats": None,
-              "lulc_error": None, "building_error": None,
-              "image": None, "satellite_image": None,
-              "soil": None, "soil_error": None}
-
-    # 1 — Satellite image
-    try:
-        sat_img, img_path = fetch_satellite_image(lat, lon)
-    except Exception as e:
-        result["image_error"] = str(e)
-        return jsonify(result)
-
-    img_w, img_h = sat_img.size
-    total_px = img_w * img_h
-
-    # Prepare annotated image
-    annotated = sat_img.copy().convert("RGBA")
-    overlay   = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
-    draw_ov   = ImageDraw.Draw(overlay)
-
-    # 2 — LULC via Roboflow
-    if HAS_ROBOFLOW:
-        try:
-            client = InferenceHTTPClient(
-                api_url="https://serverless.roboflow.com",
-                api_key=ROBOFLOW_API_KEY,
-            )
-            lulc_raw = client.run_workflow(
-                workspace_name="detect-it",
-                workflow_id="general-segmentation-api-12",
-                images={"image": img_path},
-                parameters={"classes": "road, land, park, vegetation, river"},
-                use_cache=True,
-            )
-            predictions = (
-                lulc_raw[0].get("predictions", {}).get("predictions", [])
-                or lulc_raw[0].get("predictions", [])
-                or lulc_raw[0].get("output", {}).get("predictions", [])
-            )
-
-            union_mask   = defaultdict(lambda: np.zeros((img_h, img_w), np.uint8))
-            class_counts = defaultdict(int)
-
-            for pred in predictions:
-                label  = pred.get("class", "unknown").lower().strip()
-                points = pred.get("points", [])
-                if not points:
-                    continue
-                rgb   = LULC_COLORS.get(label, (128, 128, 128))
-                alpha = int(255 * LULC_OPACITY)
-                poly  = [(int(p["x"]), int(p["y"])) for p in points]
-                draw_ov.polygon(poly, fill=(*rgb, alpha), outline=(*rgb, 200))
-
-                m = Image.new("L", (img_w, img_h), 0)
-                ImageDraw.Draw(m).polygon(poly, fill=255)
-                ma = np.array(m)
-                union_mask[label] = np.maximum(union_mask[label], ma)
-                class_counts[label] += 1
-
-            lulc = {}
-            for cls, mask in union_mask.items():
-                area = int((mask > 0).sum())
-                lulc[cls] = {"area_pct": round(area / total_px * 100, 2),
-                             "segments": class_counts[cls]}
-            result["lulc"] = lulc
-
-        except Exception as e:
-            result["lulc_error"] = str(e)
-    else:
-        result["lulc_error"] = "Roboflow SDK not installed (pip install inference-sdk)"
-
-    annotated = Image.alpha_composite(annotated, overlay)
-
-    # 3 — Buildings via YOLO
-    if HAS_YOLO and os.path.exists(YOLO_MODEL_PATH):
-        try:
-            yolo     = YOLO(YOLO_MODEL_PATH)
-            yolo_res = yolo.predict(source=img_path, conf=0.03, iou=0.30,
-                                    imgsz=640, verbose=False)
-            boxes     = yolo_res[0].boxes
-            bld_count = len(boxes)
-            result["buildings"] = bld_count
-
-            draw_ann = ImageDraw.Draw(annotated)
-            bld_areas = []
-
-            for i in range(bld_count):
-                x1, y1, x2, y2 = map(int, boxes[i].xyxy[0].tolist())
-                if yolo_res[0].masks is not None:
-                    mask = yolo_res[0].masks[i].data[0].cpu().numpy()
-                    mp   = Image.fromarray((mask * 255).astype(np.uint8))
-                    mp   = mp.resize((img_w, img_h))
-                    ma   = np.array(mp)
-                    bld_areas.append(int((ma > 127).sum()))
-                    bo = np.zeros((img_h, img_w, 4), dtype=np.uint8)
-                    bo[ma > 127] = (255, 140, 0, 90)
-                    annotated = Image.alpha_composite(annotated,
-                                                      Image.fromarray(bo, "RGBA"))
-                    draw_ann = ImageDraw.Draw(annotated)
-                else:
-                    bld_areas.append((x2 - x1) * (y2 - y1))
-                draw_ann.rectangle([x1, y1, x2, y2], outline=(255, 200, 0, 255), width=2)
-
-            if bld_areas:
-                result["building_stats"] = {
-                    "total_footprint_pct": round(sum(bld_areas) / total_px * 100, 2),
-                    "avg_area_pct":  round(float(np.mean(bld_areas)) / total_px * 100, 4),
-                    "largest_pct":   round(max(bld_areas) / total_px * 100, 4),
-                    "smallest_pct":  round(min(bld_areas) / total_px * 100, 4),
-                }
-        except Exception as e:
-            result["building_error"] = str(e)
-    else:
-        result["building_error"] = "YOLO not available (pip install ultralytics)"
-
-    # 4 — Encode images
-    ann_rgb = annotated.convert("RGB")
-    buf = io.BytesIO()
-    ann_rgb.save(buf, format="JPEG", quality=85)
-    result["image"] = base64.b64encode(buf.getvalue()).decode()
-
-    # Save physical images for lighter JSON cache
-    ann_path = os.path.join(DETECT_CACHE_DIR, f"{cache_key}_annotated.jpg")
-    sat_path = os.path.join(DETECT_CACHE_DIR, f"{cache_key}_satellite.jpg")
-    ann_rgb.save(ann_path, format="JPEG", quality=85)
-    
-    # Using RGB is needed to save JPEG without transparency
-    sat_img.convert("RGB").save(sat_path, format="JPEG", quality=85)
-
-    result["image_path"] = f"/api/cache-image/{cache_key}_annotated.jpg"
-    result["satellite_image_path"] = f"/api/cache-image/{cache_key}_satellite.jpg"
-
-    # 5 — Soil classification via SoilGrids
-    try:
-        soil_url = (
-            f"https://rest.isric.org/soilgrids/v2.0/classification/query"
-            f"?lon={lon}&lat={lat}&number_classes=5"
-        )
-        soil_resp = http_requests.get(soil_url, timeout=15)
-        if soil_resp.status_code == 200:
-            soil_json = soil_resp.json()
-            primary_class = soil_json.get("wrb_class_name", "Unknown")
-            probabilities = soil_json.get("wrb_class_probability", [])
-
-            # Map to infiltration rate
-            soil_info = SOIL_INFILTRATION.get(primary_class, {
-                "rate": (5, 15), "desc": "Unknown soil classification", "drainage": "Unknown"
-            })
-            avg_rate = round((soil_info["rate"][0] + soil_info["rate"][1]) / 2, 1)
-
-            result["soil"] = {
-                "primary_class": primary_class,
-                "probabilities": probabilities,
-                "description": soil_info["desc"],
-                "drainage": soil_info["drainage"],
-                "infiltration_min": soil_info["rate"][0],
-                "infiltration_max": soil_info["rate"][1],
-                "infiltration_avg": avg_rate,
-            }
-        else:
-            result["soil_error"] = f"SoilGrids HTTP {soil_resp.status_code}"
-    except Exception as e:
-        result["soil_error"] = str(e)
-
-    # 6 — Elevation & Geocoding Constraints
-    try:
-        elev_url = f"https://api.open-meteo.com/v1/elevation?latitude={lat}&longitude={lon}"
-        elev_resp = http_requests.get(elev_url, timeout=10)
-        if elev_resp.status_code == 200:
-            result["elevation"] = elev_resp.json().get("elevation", [None])[0]
-            logger.info(f"[DETECT] Elevation: {result['elevation']}m")
-        else:
-            result["elevation_error"] = str(elev_resp.status_code)
-            logger.warning(f"[DETECT] Elevation API returned {elev_resp.status_code}")
-    except Exception as e:
-        result["elevation_error"] = str(e)
-        logger.error(f"[DETECT] Elevation error: {e}")
-        
-    try:
-        if GEOAPIFY_API_KEY:
-            geo_url = f"https://api.geoapify.com/v1/geocode/reverse?lat={lat}&lon={lon}&apiKey={GEOAPIFY_API_KEY}"
-            geo_resp = http_requests.get(geo_url, timeout=10)
-            if geo_resp.status_code == 200:
-                features = geo_resp.json().get("features", [])
-                if features:
-                    props = features[0].get("properties", {})
-                    result["place_name"] = props.get("formatted", "Unknown Location")
-                    result["district"] = props.get("district", props.get("city", "Karachi"))
-                    logger.info(f"[DETECT] Geocoded: {result['place_name']}")
-            else:
-                result["geo_error"] = str(geo_resp.status_code)
-                logger.warning(f"[DETECT] Geoapify returned {geo_resp.status_code}")
-        else:
-            logger.warning("[DETECT] GEOAPIFY_API_KEY not set, skipping geocoding")
-    except Exception as e:
-         result["geo_error"] = str(e)
-         logger.error(f"[DETECT] Geocoding error: {e}")
+    result = _run_pipeline(lat, lon, patch_id, cache_key)
 
     # ── Save to detection cache ───────────────────────────────────────────
     try:
@@ -539,6 +518,52 @@ def detect():
         pass  # Non-critical if cache write fails
 
     return jsonify(result)
+
+@app.route("/api/detect-custom", methods=["POST"])
+def detect_custom():
+    """Run the full detection pipeline on a user-supplied lat/lon coordinate."""
+    data = request.json or {}
+    try:
+        lat = float(data["lat"])
+        lon = float(data["lon"])
+    except (KeyError, ValueError, TypeError) as e:
+        return jsonify({"error": f"Invalid lat/lon: {e}"}), 400
+
+    custom_label = (data.get("label") or "").strip() or None
+    logger.info(f"[DETECT-CUSTOM] lat={lat}, lon={lon}, label={custom_label}")
+
+    hash_str  = hashlib.md5(f"{lat:.6f}_{lon:.6f}".encode()).hexdigest()[:8]
+    patch_id  = f"custom_{hash_str}"
+    cache_key = f"custom_{hash_str}"
+    cache_path = os.path.join(DETECT_CACHE_DIR, f"{cache_key}.json")
+
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, "r") as f:
+                cached = json.load(f)
+            cached["cached"] = True
+            logger.info(f"[DETECT-CUSTOM] Returning cached result for {patch_id}")
+            return jsonify(cached)
+        except Exception as e:
+            logger.warning(f"[DETECT-CUSTOM] Corrupted cache {cache_key}: {e}")
+
+    result = _run_pipeline(lat, lon, patch_id, cache_key)
+    result["patch"]        = patch_id
+    result["is_custom"]    = True
+    result["custom_label"] = custom_label
+
+    try:
+        cache_copy = dict(result)
+        cache_copy.pop("image", None)
+        cache_copy.pop("satellite_image", None)
+        with open(cache_path, "w") as f:
+            json.dump(cache_copy, f)
+        logger.info(f"[DETECT-CUSTOM] Cached to {cache_key}.json")
+    except Exception:
+        pass
+
+    return jsonify(result)
+
 
 @app.route("/api/cache-image/<filename>")
 def cache_image(filename):
@@ -675,23 +700,27 @@ def cached_spots():
             try:
                 with open(os.path.join(DETECT_CACHE_DIR, f), "r") as fh:
                     data = json.load(fh)
+                    soil = data.get("soil") or {}
                     spots.append({
-                        "patch": data.get("patch"),
-                        "lat": data.get("lat"),
-                        "lon": data.get("lon"),
-                        "place_name": data.get("place_name"),
-                        "district": data.get("district"),
-                        "elevation": data.get("elevation"),
-                        "soil_class": data.get("soil", {}).get("primary_class") if data.get("soil") else None,
-                        "drainage": data.get("soil", {}).get("drainage") if data.get("soil") else None,
-                        "infiltration_avg": data.get("soil", {}).get("infiltration_avg") if data.get("soil") else None,
-                        "buildings": data.get("buildings"),
-                        "building_footprint_pct": data.get("building_stats", {}).get("total_footprint_pct") if data.get("building_stats") else None,
-                        "has_recommendation": "green_solution_recommendation" in data,
+                        "patch":                 data.get("patch"),
+                        "lat":                   data.get("lat"),
+                        "lon":                   data.get("lon"),
+                        "place_name":            data.get("place_name"),
+                        "district":              data.get("district"),
+                        "elevation":             data.get("elevation"),
+                        "soil_class":            soil.get("primary_class"),
+                        "drainage":              soil.get("drainage"),
+                        "infiltration_avg":      soil.get("infiltration_avg"),
+                        "buildings":             data.get("buildings"),
+                        "building_footprint_pct": (data.get("building_stats") or {}).get("total_footprint_pct"),
+                        "has_recommendation":    "green_solution_recommendation" in data,
+                        "is_custom":             data.get("is_custom", False),
+                        "custom_label":          data.get("custom_label"),
                     })
             except Exception:
                 pass
-    spots.sort(key=lambda x: x.get("patch") or 0)
+    # TWI spots first (numeric patch), then custom spots (string patch)
+    spots.sort(key=lambda x: (isinstance(x.get("patch"), str), x.get("patch") or 0))
     return jsonify({"spots": spots})
 
 

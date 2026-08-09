@@ -19,15 +19,39 @@ const DRAINAGE_COLORS = {
   'Very Poor':     { color: '#ef4444', bg: 'bg-red-500/20',    border: 'border-red-500/30' },
 };
 
-export default function DetectionTab({ twiData, onBack, detections, setDetections, selectedPatch, setSelectedPatch }) {
+export default function DetectionTab({ twiData, onBack, detections, setDetections, selectedPatch, setSelectedPatch, customSpots, setCustomSpots }) {
   const [detecting, setDetecting] = useState(false);
   const [progress, setProgress] = useState({ done: 0, total: 0 });
+
+  // Custom spot form state
+  const [showCustomForm, setShowCustomForm] = useState(true);
+  const [customLat, setCustomLat] = useState('');
+  const [customLon, setCustomLon] = useState('');
+  const [customLabel, setCustomLabel] = useState('');
+  const [customAnalyzing, setCustomAnalyzing] = useState(false);
+  const [customError, setCustomError] = useState(null);
 
   const pts = twiData?.points || [];
   const allDetected = pts.length > 0 && Object.keys(detections).length === pts.length;
 
+  // Load persisted custom spots from backend cache on mount
   useEffect(() => {
-    // If we have detections and no selected patch, select the first one.
+    fetch('/api/cached-spots')
+      .then(r => r.json())
+      .then(data => {
+        const cached = (data.spots || []).filter(s => s.is_custom);
+        if (cached.length > 0) {
+          setCustomSpots(prev => {
+            const existingIds = new Set(prev.map(s => s.patch));
+            const newOnes = cached.filter(s => !existingIds.has(s.patch));
+            return [...prev, ...newOnes];
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (Object.keys(detections).length > 0 && !selectedPatch) {
       setSelectedPatch(pts[0]?.patch);
     }
@@ -82,6 +106,53 @@ export default function DetectionTab({ twiData, onBack, detections, setDetection
     }
   }
 
+  async function handleCustomDetect() {
+    const lat = parseFloat(customLat);
+    const lon = parseFloat(customLon);
+    if (isNaN(lat) || isNaN(lon)) {
+      setCustomError('Please enter valid latitude and longitude values.');
+      return;
+    }
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      setCustomError('Latitude must be -90 to 90, longitude -180 to 180.');
+      return;
+    }
+    setCustomAnalyzing(true);
+    setCustomError(null);
+    try {
+      const res = await fetch('/api/detect-custom', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lat, lon, label: customLabel.trim() || null }),
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        setCustomError(`Server error ${res.status} — please restart the Flask backend and try again.`);
+        setCustomAnalyzing(false);
+        return;
+      }
+      const result = await res.json();
+      if (result.error) { setCustomError(result.error); setCustomAnalyzing(false); return; }
+      const patchId = result.patch;
+      setDetections(prev => ({ ...prev, [patchId]: result }));
+      setCustomSpots(prev => {
+        const exists = prev.find(s => s.patch === patchId);
+        if (exists) return prev.map(s => s.patch === patchId ? { ...s, custom_label: result.custom_label, place_name: result.place_name } : s);
+        return [...prev, {
+          patch: patchId, lat, lon,
+          max_twi: null, is_custom: true,
+          custom_label: result.custom_label || null,
+          place_name: result.place_name || null,
+        }];
+      });
+      setSelectedPatch(patchId);
+      setCustomLat(''); setCustomLon(''); setCustomLabel('');
+    } catch (e) {
+      setCustomError(e.message);
+    }
+    setCustomAnalyzing(false);
+  }
+
   const aggregate = useMemo(() => {
     const vals = Object.values(detections).filter(d => !d.error);
     if (!vals.length) return null;
@@ -117,7 +188,22 @@ export default function DetectionTab({ twiData, onBack, detections, setDetection
   }
 
   const selectedDet = selectedPatch ? detections[selectedPatch] : null;
-  const currentPt = pts.find(p => p.patch === selectedPatch);
+  const currentPt = pts.find(p => p.patch === selectedPatch) || customSpots.find(s => s.patch === selectedPatch);
+
+  async function loadCustomDetection(spot) {
+    if (detections[spot.patch]) { setSelectedPatch(spot.patch); return; }
+    setSelectedPatch(spot.patch);
+    try {
+      const res = await fetch('/api/detect-custom', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lat: spot.lat, lon: spot.lon, label: spot.custom_label }),
+      });
+      if (!res.ok) return;
+      const result = await res.json();
+      setDetections(prev => ({ ...prev, [spot.patch]: result }));
+    } catch (e) { /* silent */ }
+  }
 
   return (
     <div className="flex flex-col h-full text-white bg-gray-950">
@@ -180,43 +266,149 @@ export default function DetectionTab({ twiData, onBack, detections, setDetection
       <div className="flex-1 flex overflow-hidden">
         
         {/* Left Side: Spot List */}
-        <div className="w-72 bg-gray-900 overflow-y-auto border-r border-gray-800 custom-scrollbar z-0 relative shadow-2xl">
-          <div className="p-4 grid gap-2">
-            {pts.map((pt, idx) => {
-              const det = detections[pt.patch];
-              const isSelected = selectedPatch === pt.patch;
-              
-              return (
-                <button 
-                  key={pt.patch}
-                  onClick={() => setSelectedPatch(pt.patch)}
-                  className={`w-full text-left p-4 rounded-xl border transition-all duration-200 ${
-                    isSelected 
-                      ? 'bg-blue-600/10 border-blue-500 shadow-[0_0_15px_rgba(59,130,246,0.1)]' 
-                      : 'bg-gray-800 border-gray-700 hover:border-gray-500 hover:bg-gray-700/50'
-                  }`}
-                >
-                  <div className="flex justify-between items-center mb-2">
-                    <span className={`font-bold ${isSelected ? 'text-blue-400' : 'text-gray-200'}`}>Spot {idx + 1}</span>
-                    <span className="text-xs text-red-400 font-mono">TWI: {pt.max_twi}</span>
+        <div className="w-72 bg-gray-900 overflow-y-auto border-r border-gray-800 custom-scrollbar z-0 relative shadow-2xl flex flex-col">
+
+          {/* ── Custom Spot Input Panel ── */}
+          <div className="border-b border-gray-800 shrink-0">
+            <button
+              onClick={() => setShowCustomForm(v => !v)}
+              className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-gray-800/50 transition-colors"
+            >
+              <span className="flex items-center gap-2 text-sm font-semibold text-cyan-400">
+                <span>📍</span> Analyze Custom Location
+              </span>
+              <span className="text-gray-500 text-xs">{showCustomForm ? '▲' : '▼'}</span>
+            </button>
+
+            {showCustomForm && (
+              <div className="px-4 pb-4 space-y-2.5">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[10px] text-gray-500 uppercase tracking-wider block mb-1">Latitude</label>
+                    <input
+                      type="number" step="any" placeholder="24.8600"
+                      value={customLat} onChange={e => setCustomLat(e.target.value)}
+                      className="w-full bg-gray-800 border border-gray-700 rounded-lg px-2.5 py-2 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-cyan-500 transition-colors"
+                    />
                   </div>
-                  
-                  {det ? (
-                    det.error ? (
-                      <span className="text-xs text-red-500">Error rendering</span>
-                    ) : (
-                      <div className="text-xs text-gray-400 font-mono flex items-center gap-2">
-                        <span className="flex items-center text-orange-400"><span className="text-[10px] mr-1">🏢</span>{det.buildings}</span>
-                        <span className="text-gray-600">|</span>
-                        <span>{Object.keys(det.lulc || {}).length} zones</span>
-                      </div>
-                    )
-                  ) : (
-                    <span className="text-[11px] text-gray-400 italic">Pending...</span>
-                  )}
+                  <div>
+                    <label className="text-[10px] text-gray-500 uppercase tracking-wider block mb-1">Longitude</label>
+                    <input
+                      type="number" step="any" placeholder="67.0100"
+                      value={customLon} onChange={e => setCustomLon(e.target.value)}
+                      className="w-full bg-gray-800 border border-gray-700 rounded-lg px-2.5 py-2 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-cyan-500 transition-colors"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="text-[10px] text-gray-500 uppercase tracking-wider block mb-1">Label (optional)</label>
+                  <input
+                    type="text" placeholder="e.g. Lyari Industrial Zone"
+                    value={customLabel} onChange={e => setCustomLabel(e.target.value)}
+                    onKeyDown={e => e.key === 'Enter' && handleCustomDetect()}
+                    className="w-full bg-gray-800 border border-gray-700 rounded-lg px-2.5 py-2 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-cyan-500 transition-colors"
+                  />
+                </div>
+                {customError && (
+                  <p className="text-xs text-red-400 bg-red-900/20 border border-red-500/30 rounded-lg px-3 py-2">{customError}</p>
+                )}
+                <button
+                  onClick={handleCustomDetect}
+                  disabled={customAnalyzing || !customLat || !customLon}
+                  className="w-full py-2.5 rounded-lg font-bold text-sm transition-all flex items-center justify-center gap-2 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white disabled:opacity-50 disabled:cursor-not-allowed shadow-[0_0_12px_rgba(6,182,212,0.3)]"
+                >
+                  {customAnalyzing ? (
+                    <><div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" /> Analyzing...</>
+                  ) : '🔍 Run Detection'}
                 </button>
-              );
-            })}
+              </div>
+            )}
+          </div>
+
+          <div className="flex-1 overflow-y-auto custom-scrollbar">
+            {/* Custom spots */}
+            {customSpots.length > 0 && (
+              <div className="p-3">
+                <div className="text-[10px] text-cyan-500 uppercase tracking-widest font-bold mb-2 px-1">Custom Spots</div>
+                <div className="grid gap-2">
+                  {customSpots.map((spot) => {
+                    const det = detections[spot.patch];
+                    const isSelected = selectedPatch === spot.patch;
+                    const displayName = spot.custom_label || spot.place_name || spot.patch;
+                    return (
+                      <button
+                        key={spot.patch}
+                        onClick={() => loadCustomDetection(spot)}
+                        className={`w-full text-left p-3 rounded-xl border transition-all duration-200 ${
+                          isSelected
+                            ? 'bg-cyan-600/10 border-cyan-500 shadow-[0_0_15px_rgba(6,182,212,0.15)]'
+                            : 'bg-gray-800 border-gray-700 hover:border-cyan-700/50 hover:bg-gray-700/50'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2">
+                          <span className="text-cyan-400 mt-0.5 shrink-0">📍</span>
+                          <div className="min-w-0">
+                            <p className={`text-sm font-semibold truncate ${isSelected ? 'text-cyan-300' : 'text-gray-200'}`}>{displayName}</p>
+                            <p className="text-[10px] text-gray-500 font-mono">{spot.lat?.toFixed(4)}, {spot.lon?.toFixed(4)}</p>
+                            {det && !det.error && (
+                              <div className="text-xs text-gray-400 font-mono flex items-center gap-2 mt-1">
+                                <span className="text-orange-400">🏢 {det.buildings}</span>
+                                <span className="text-gray-600">|</span>
+                                <span>{Object.keys(det.lulc || {}).length} zones</span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* TWI spots */}
+            {pts.length > 0 && (
+              <div className="p-3">
+                {customSpots.length > 0 && (
+                  <div className="text-[10px] text-gray-500 uppercase tracking-widest font-bold mb-2 px-1">TWI Hotspots</div>
+                )}
+                <div className="grid gap-2">
+                  {pts.map((pt, idx) => {
+                    const det = detections[pt.patch];
+                    const isSelected = selectedPatch === pt.patch;
+                    return (
+                      <button
+                        key={pt.patch}
+                        onClick={() => setSelectedPatch(pt.patch)}
+                        className={`w-full text-left p-4 rounded-xl border transition-all duration-200 ${
+                          isSelected
+                            ? 'bg-blue-600/10 border-blue-500 shadow-[0_0_15px_rgba(59,130,246,0.1)]'
+                            : 'bg-gray-800 border-gray-700 hover:border-gray-500 hover:bg-gray-700/50'
+                        }`}
+                      >
+                        <div className="flex justify-between items-center mb-2">
+                          <span className={`font-bold ${isSelected ? 'text-blue-400' : 'text-gray-200'}`}>Spot {idx + 1}</span>
+                          <span className="text-xs text-red-400 font-mono">TWI: {pt.max_twi}</span>
+                        </div>
+                        {det ? (
+                          det.error ? <span className="text-xs text-red-500">Error</span> : (
+                            <div className="text-xs text-gray-400 font-mono flex items-center gap-2">
+                              <span className="text-orange-400">🏢 {det.buildings}</span>
+                              <span className="text-gray-600">|</span>
+                              <span>{Object.keys(det.lulc || {}).length} zones</span>
+                            </div>
+                          )
+                        ) : <span className="text-[11px] text-gray-400 italic">Pending...</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {pts.length === 0 && customSpots.length === 0 && (
+              <div className="p-6 text-center text-gray-600 text-sm">No spots yet. Use the panel above or run TWI Analysis.</div>
+            )}
           </div>
         </div>
 
@@ -400,7 +592,11 @@ export default function DetectionTab({ twiData, onBack, detections, setDetection
                
                {/* Location Info */}
                <div className="text-center text-xs text-gray-400 pt-4">
-                 Coordinates: {currentPt.lat.toFixed(6)}, {currentPt.lon.toFixed(6)} • Max TWI: {currentPt.max_twi}
+                 {currentPt?.is_custom ? (
+                   <span>📍 {currentPt.custom_label || 'Custom Spot'} • {currentPt.lat?.toFixed(6)}, {currentPt.lon?.toFixed(6)}</span>
+                 ) : (
+                   <span>Coordinates: {currentPt?.lat?.toFixed(6)}, {currentPt?.lon?.toFixed(6)} • Max TWI: {currentPt?.max_twi}</span>
+                 )}
                </div>
 
             </div>

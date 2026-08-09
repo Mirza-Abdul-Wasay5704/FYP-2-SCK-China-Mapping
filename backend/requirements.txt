@@ -9,6 +9,10 @@ numpy>=1.24
 Pillow>=10.0
 requests>=2.31
 folium>=0.15
+pandas>=2.0
+openpyxl>=3.1
+google-genai
+python-dotenv
 
 # LULC Segmentation (Roboflow)
 inference-sdk>=0.26

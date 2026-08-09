@@ -165,7 +165,9 @@ export default function SmartInsightsTab() {
             <div className="flex items-center gap-2 min-w-0">
               <MapPin className="w-4 h-4 text-green-400 shrink-0" />
               {selectedSpot ? (
-                <p className="text-white font-medium text-sm truncate">{selectedSpot.place_name || `Hotspot #${selectedSpot.patch}`}</p>
+                <p className="text-white font-medium text-sm truncate">
+                  {selectedSpot.custom_label || selectedSpot.place_name || `Hotspot #${selectedSpot.patch}`}
+                </p>
               ) : (
                 <span className="text-gray-400 text-sm">Choose a hotspot...</span>
               )}
@@ -184,12 +186,20 @@ export default function SmartInsightsTab() {
                   }`}
                 >
                   <div className={`w-7 h-7 rounded-md flex items-center justify-center text-xs font-bold shrink-0 ${
+                    spot.is_custom ? 'bg-cyan-500/20 text-cyan-400' :
                     spot.has_recommendation ? 'bg-green-500/20 text-green-400' : 'bg-gray-800 text-gray-400'
                   }`}>
-                    {spot.patch || '?'}
+                    {spot.is_custom ? '📍' : (spot.patch || '?')}
                   </div>
                   <div className="min-w-0 flex-1">
-                    <p className="text-white text-sm font-medium truncate">{spot.place_name || `Hotspot #${spot.patch}`}</p>
+                    <div className="flex items-center gap-2">
+                      <p className="text-white text-sm font-medium truncate">
+                        {spot.custom_label || spot.place_name || `Hotspot #${spot.patch}`}
+                      </p>
+                      {spot.is_custom && (
+                        <span className="shrink-0 text-[9px] font-bold text-cyan-400 bg-cyan-500/10 border border-cyan-500/30 px-1.5 py-0.5 rounded-full uppercase tracking-wider">custom</span>
+                      )}
+                    </div>
                     <p className="text-gray-500 text-[11px] truncate">{spot.soil_class || 'Unknown'} · {spot.buildings ?? '?'} bldgs · {spot.elevation != null ? `${spot.elevation}m` : '—'}</p>
                   </div>
                   {spot.has_recommendation && <CheckCircle2 className="w-4 h-4 text-green-500 shrink-0" />}

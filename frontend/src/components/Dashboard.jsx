@@ -18,6 +18,7 @@ export default function Dashboard({ selectedDistrict, onBack }) {
   // Persistent States
   const [detections, setDetections] = useState({});
   const [selectedPatch, setSelectedPatch] = useState(null);
+  const [customSpots, setCustomSpots] = useState([]);
   
   const [climateChatHistory, setClimateChatHistory] = useState([
     { role: 'assistant', content: 'Hello! I am your Karachi AI Climate Expert. I analyze 25 years of local data and real-time detection caches. How can I help you understand urban flooding or climate patterns in Karachi?' }
@@ -42,7 +43,7 @@ export default function Dashboard({ selectedDistrict, onBack }) {
       case 'detection':
         return (
           <div className="h-full w-full overflow-y-auto animate-fadeIn bg-gray-950">
-          <DetectionTab district={selectedDistrict} twiData={twiData} onBack={() => setActiveTab('twi')} detections={detections} setDetections={setDetections} selectedPatch={selectedPatch} setSelectedPatch={setSelectedPatch} />
+          <DetectionTab district={selectedDistrict} twiData={twiData} onBack={() => setActiveTab('twi')} detections={detections} setDetections={setDetections} selectedPatch={selectedPatch} setSelectedPatch={setSelectedPatch} customSpots={customSpots} setCustomSpots={setCustomSpots} />
           </div>
         );
       case 'climate':
@@ -54,7 +55,7 @@ export default function Dashboard({ selectedDistrict, onBack }) {
       case 'insights':
         return (
           <div className="h-full w-full overflow-y-auto animate-fadeIn bg-gray-950">
-            <SmartInsightsTab />
+            <SmartInsightsTab customSpots={customSpots} />
           </div>
         );
       default:
